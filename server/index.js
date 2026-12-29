@@ -38,7 +38,7 @@ let User, Product, Order;
 if (process.env.MONGODB_URI) {
   // emailVerified has no default: pre-v2 accounts have it undefined and are
   // grandfathered as verified in syncUser(). New signups set it false.
-  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"},emailVerified:Boolean,otpHash:String,otpPurpose:String,otpExpires:Date,otpAttempts:{type:Number,default:0},otpSentAt:Date,addresses:{type:Array,default:[]}},{timestamps:true});
+  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"},emailVerified:Boolean,otpHash:String,otpPurpose:String,otpExpires:Date,otpAttempts:{type:Number,default:0},otpSentAt:Date,addresses:{type:Array,default:[]},cart:{type:Array,default:[]}},{timestamps:true});
   const productSchema = new mongoose.Schema({name:String,price:Number,compareAt:Number,category:String,description:String,stock:{type:Number,default:0},image:String,featured:Boolean,isActive:{type:Boolean,default:true}},{timestamps:true});
   const orderSchema = new mongoose.Schema({userId:String,customer:Object,items:Array,subtotal:Number,shipping:Number,total:Number,status:{type:String,default:"awaiting_payment"},paymentMethod:String,paymentStatus:{type:String,default:"pending"},razorpayOrderId:String,razorpayPaymentId:String,statusHistory:{type:Array,default:[]},stockDeducted:{type:Boolean,default:false}},{timestamps:true});
   User = mongoose.model("User", userSchema); Product = mongoose.model("Product", productSchema); Order = mongoose.model("Order", orderSchema);
@@ -229,6 +229,31 @@ app.delete("/api/addresses/:id",auth,async(req,res)=>{
 });
 
 const sanitizeProduct=(b={})=>({name:String(b.name||"").trim(),price:Math.max(0,Number(b.price)||0),compareAt:b.compareAt?Number(b.compareAt):undefined,category:String(b.category||"").trim(),description:String(b.description||"").trim(),stock:Math.max(0,Number(b.stock)||0),image:validImage(b.image),featured:!!b.featured,...(b.isActive!==undefined?{isActive:!!b.isActive}:{})});
+
+// Server-side cart: same account = same cart on mobile + laptop.
+async function sanitizeCartItems(items){
+  const out=new Map();
+  for(const it of Array.isArray(items)?items:[]){
+    const prod=await store.product(it.id||it.productId);
+    if(!prod||prod.isActive===false) continue;
+    const qty=Math.max(1,Math.min(10,Number(it.quantity)||1));
+    const prev=out.get(prod.id);
+    out.set(prod.id,{id:prod.id,name:prod.name,price:prod.price,compareAt:prod.compareAt,image:prod.image,category:prod.category,quantity:Math.min(10,(prev?.quantity||0)+qty)});
+  }
+  return [...out.values()];
+}
+const userCart=u=>Array.isArray(u?.cart)?u.cart:[];
+async function saveCart(userId,items){ const cart=await sanitizeCartItems(items); await store.updateUser(userId,{cart}); return cart; }
+app.get("/api/cart",auth,async(req,res)=>res.json({cart:await sanitizeCartItems(userCart(req.dbUser))}));
+app.put("/api/cart",auth,async(req,res)=>res.json({cart:await saveCart(req.user.sub,req.body?.items||req.body?.cart||[])}));
+app.post("/api/cart",auth,async(req,res)=>{
+  // merge guest/local items into saved cart (quantities add), or add one item
+  const incoming=req.body?.items||req.body?.cart||(req.body?.id?[{id:req.body.id,quantity:req.body.quantity||1}]:[]);
+  res.json({cart:await saveCart(req.user.sub,[...userCart(req.dbUser),...incoming])});
+});
+app.delete("/api/cart",auth,async(req,res)=>{await store.updateUser(req.user.sub,{cart:[]});res.json({ok:true,cart:[]});});
+app.delete("/api/cart/:id",auth,async(req,res)=>res.json({cart:await saveCart(req.user.sub,userCart(req.dbUser).filter(i=>i.id!==req.params.id))}));
+
 app.get("/api/products",async(_req,res)=>res.json({products:await store.products()}));
 app.get("/api/products/:id",async(req,res)=>{const p=await store.product(req.params.id);if(!p||p.isActive===false)return res.status(404).json({error:"Product not found"});res.json({product:p});});
 app.get("/api/admin/products",auth,adminOnly,async(_req,res)=>res.json({products:await store.products(true)}));
@@ -270,6 +295,7 @@ app.post("/api/orders",auth,async(req,res)=>{
     const draft=await buildOrder(req.user.sub,req.body);
     const order=await store.createOrder({...draft,status:"awaiting_payment",paymentMethod:"manual",paymentStatus:"pending",
       statusHistory:[historyEntry("placed","Order placed"),historyEntry("awaiting_payment","Awaiting payment confirmation via WhatsApp/Instagram")]});
+    await store.updateUser(req.user.sub,{cart:[]});
     res.status(201).json({order:await store.order(order.id)});
   }catch(e){res.status(400).json({error:e.message});}
 });
@@ -290,6 +316,7 @@ app.post("/api/payment/razorpay/create",auth,async(req,res)=>{
   try{
     const draft=await buildOrder(req.user.sub,req.body);
     const order=await store.createOrder({...draft,status:"pending_payment",paymentMethod:"razorpay",paymentStatus:"pending",statusHistory:[historyEntry("placed","Order placed"),historyEntry("pending_payment","Waiting for Razorpay payment")]});
+    await store.updateUser(req.user.sub,{cart:[]});
     await razorpayCheckout(order,res);
   }catch(e){res.status(400).json({error:e.message||"Could not start payment"});}
 });
@@ -344,6 +371,11 @@ app.patch("/api/admin/orders/:id",auth,adminOnly,async(req,res)=>{
 });
 
 const dist=path.join(__dirname,"..","dist");
-app.use(express.static(dist));
-app.get(/^(?!\/api\/).*/,(_req,res)=>res.sendFile(path.join(dist,"index.html")));
+// index.html must never be cached or phones/laptops keep serving an old
+// bundle (stale checkout) after a deploy; hashed assets cache forever.
+app.use(express.static(dist,{index:false,setHeaders:(res,file)=>{
+  if(file.endsWith("index.html")) res.setHeader("Cache-Control","no-cache, no-store, must-revalidate");
+  else if(/\/assets\//.test(file)) res.setHeader("Cache-Control","public, max-age=31536000, immutable");
+}}));
+app.get(/^(?!\/api\/).*/,(_req,res)=>{res.setHeader("Cache-Control","no-cache, no-store, must-revalidate");res.sendFile(path.join(dist,"index.html"));});
 app.listen(PORT,()=>console.log(`Shynora server on http://localhost:${PORT}`));
