@@ -1,0 +1,14 @@
+@import "tailwindcss";
+:root{
+  --bg:#f8f3ef;
+  --card:#fffaf7;
+  --green:#2f4f46;
+  --pink:#e8cfc9;
+  --text:#1f1f1f;
+}
+
+body{
+  background:var(--bg);
+  color:var(--text);
+  font-family:'Poppins',sans-serif;
+}
