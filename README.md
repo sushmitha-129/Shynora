@@ -1,38 +1,50 @@
 # Shynora — Anti-tarnish Jewellery Store
 
 Real-life storefront: React + Vite frontend, Express API, MongoDB (Mongoose),
-JWT auth with hashed passwords, cart, checkout, orders, admin dashboard
-(add/delete products, view orders, update status, mark paid), Razorpay-ready
-checkout with UPI/WhatsApp fallback when keys are absent.
+verified email-OTP auth, cart, checkout (Razorpay / UPI / Cash on Delivery),
+Amazon-style order tracking, admin dashboard (stats, product add/edit/hide,
+order status + payment management). Fully responsive (mobile/tablet/laptop).
+Live: https://shynora.onrender.com (Render free + MongoDB Atlas free).
+
+## Auth (v2)
+- New signups must verify a 6-digit email OTP (hashed, 10-min expiry,
+  5 attempts max, 60s resend cooldown) before they can log in.
+- Forgot/reset password also uses an email OTP. Passwords need 8+ chars
+  with a letter and a number; stored bcrypt-hashed.
+- Accounts created before v2 are grandfathered as verified.
+- Admin: any account whose email is in `ADMIN_EMAILS` is promoted to admin
+  automatically on login (even if created earlier) and lands on `/admin`.
+- **Production requires SMTP** (`SMTP_HOST/PORT/USER/PASS/FROM`, e.g. free
+  Brevo `smtp-relay.brevo.com:587`). Without it, new signups are refused with
+  a clear message rather than fake-verified. Existing/admin login still works.
+  Locally (non-production) the OTP is returned as `devOtp` for testing only.
+
+## Orders & payment (v2)
+- Razorpay: order starts `pending_payment`; only a verified signature marks
+  it paid + confirmed. Retry payment from My Orders.
+- UPI: order is `awaiting_payment` (reserved, NOT confirmed) until admin
+  clicks "Mark Paid & Confirm" after checking the screenshot.
+- Cash on Delivery: confirmed immediately, pay on arrival.
+- Status flow: placed → confirmed → dispatched → shipped →
+  out_for_delivery → delivered (or cancelled), with a saved timeline the
+  customer sees in My Orders. Stock is deducted once on confirmation.
 
 ## Run locally
 ```bash
 npm install
 npm run build
 npm start          # http://localhost:5000 (API + built frontend)
-# frontend dev with hot reload: npm run dev (set VITE_API_URL=http://localhost:5000)
 ```
 Without `MONGODB_URI` the server runs in in-memory demo mode with seed
-products (data resets on restart) so the site works immediately.
+products (data resets on restart).
 
-## Free deployment (recommended: one Render service + MongoDB Atlas)
-Firebase Hosting alone cannot run the Node backend, so use Render free tier
-for frontend+API together, with MongoDB Atlas free cluster for cloud data.
-Free address looks like `https://shynora.onrender.com` (no .vercel.app).
-A custom domain can be attached later; `firebase.json` is included if the
-frontend is ever split to Firebase Hosting (`shynora.web.app` style) with
-`VITE_API_URL` pointing at the Render API.
+## Deployment (Render free + MongoDB Atlas)
+1. MongoDB Atlas: free M0 cluster, database user, network access 0.0.0.0/0.
+2. Render: Blueprint from this repo (`render.yaml`), free plan.
+3. Set env vars in Render: `MONGODB_URI`, `ADMIN_EMAILS`, SMTP vars above,
+   `UPI_ID`, `WHATSAPP_NUMBER`; `JWT_SECRET` auto-generates.
+4. Razorpay (needs account + KYC): add `RAZORPAY_KEY_ID`/`RAZORPAY_KEY_SECRET`
+   and online payment switches on automatically. Never commit keys.
 
-1. MongoDB Atlas: create free M0 cluster, database user, allow network
-   access from anywhere (0.0.0.0/0), copy connection string.
-2. Render: New > Blueprint > connect this repo (uses `render.yaml`), or
-   New Web Service with build `npm install && npm run build`, start `npm start`.
-3. Set env vars in Render: `MONGODB_URI`, `ADMIN_EMAILS` (your email),
-   `UPI_ID`, `WHATSAPP_NUMBER`; `JWT_SECRET` auto-generates via blueprint.
-4. Deploy, open the site, register once with the ADMIN_EMAILS email —
-   that account becomes admin. Manage products/orders at `/admin/login`.
-5. Razorpay (optional, needs your Razorpay account + KYC): add
-   `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` in Render env. Checkout then
-   switches from UPI-manual to Razorpay automatically. Never commit keys.
-
-Note: Render free tier sleeps after inactivity; first load may take ~30s.
+Note: Render free tier sleeps after inactivity; first load may take ~50s.
+Seed product prices are placeholders — confirm real prices in Admin.
