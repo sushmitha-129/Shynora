@@ -26,7 +26,7 @@ export function AuthLayout({ title, subtitle, children, footer }) {
     </div>
    </div></div>;
 }
-export const inputCls = "w-full p-4 rounded-2xl border border-[#e3d5cf] bg-white outline-none focus:border-[#2f4f46] focus:ring-2 focus:ring-[#2f4f46]/20 min-h-[52px]";
+export const inputCls = "w-full max-w-full min-w-0 p-4 rounded-2xl border border-[#e3d5cf] bg-white outline-none focus:border-[#2f4f46] focus:ring-2 focus:ring-[#2f4f46]/20 min-h-[52px]";
 export const btnCls = "w-full bg-[#2f4f46] text-white py-4 rounded-full text-base font-semibold min-h-[52px] disabled:opacity-60 active:scale-[.99] transition";
 export function Field({ label, ...props }) {
   return <label className="block mb-4"><span className="block text-sm font-medium mb-1.5">{label}</span><input {...props} className={inputCls}/></label>;

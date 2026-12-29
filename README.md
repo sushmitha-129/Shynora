@@ -1,7 +1,7 @@
 # Shynora — Anti-tarnish Jewellery Store
 
 Real-life storefront: React + Vite frontend, Express API, MongoDB (Mongoose),
-verified email-OTP auth, cart, checkout (Razorpay / UPI / Cash on Delivery),
+verified email-OTP auth, cart, checkout (Razorpay UPI / WhatsApp-Instagram confirm, no COD), saved addresses with PIN auto-fill + current-location fill,
 Amazon-style order tracking, admin dashboard (stats, product add/edit/hide,
 order status + payment management). Fully responsive (mobile/tablet/laptop).
 Live: https://shynora.onrender.com (Render free + MongoDB Atlas free).
@@ -19,12 +19,14 @@ Live: https://shynora.onrender.com (Render free + MongoDB Atlas free).
   a clear message rather than fake-verified. Existing/admin login still works.
   Locally (non-production) the OTP is returned as `devOtp` for testing only.
 
-## Orders & payment (v2)
+## Orders, addresses & payment (v2/v3)
+- Saved addresses per user (CRUD, default, Home/Work), PIN-code city/state
+  auto-fill, and browser current-location reverse-geocode fill at checkout.
 - Razorpay: order starts `pending_payment`; only a verified signature marks
   it paid + confirmed. Retry payment from My Orders.
-- UPI: order is `awaiting_payment` (reserved, NOT confirmed) until admin
-  clicks "Mark Paid & Confirm" after checking the screenshot.
-- Cash on Delivery: confirmed immediately, pay on arrival.
+- WhatsApp/Instagram: order is `awaiting_payment` (reserved, NOT confirmed)
+  until admin clicks "Mark Paid & Confirm" after checking UPI payment.
+  Cash on Delivery is not offered; the API rejects it.
 - Status flow: placed → confirmed → dispatched → shipped →
   out_for_delivery → delivered (or cancelled), with a saved timeline the
   customer sees in My Orders. Stock is deducted once on confirmation.
