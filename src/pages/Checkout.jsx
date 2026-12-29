@@ -82,7 +82,7 @@ export default function Checkout(){
        <input type="radio" name="payment" disabled={m.disabled} checked={method===m.id} onChange={()=>setMethod(m.id)} className="mt-1 w-5 h-5 accent-[#2f4f46] shrink-0"/>
        <span className="min-w-0"><span className="font-semibold block">{m.title}</span><span className="text-sm text-gray-500">{m.desc}</span></span>
       </label>)}</div>
-     <p className="text-sm text-gray-500 mt-4">No Cash on Delivery. Orders confirm only after payment is verified — no auto-confirmation.</p>
+     <p className="text-sm text-gray-500 mt-4">Orders confirm only after payment is verified — no auto-confirmation.</p>
     </section>
    </div>
    <aside className="bg-white rounded-3xl shadow-sm p-4 sm:p-8 lg:sticky lg:top-24 w-full min-w-0">
