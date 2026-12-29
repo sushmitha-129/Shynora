@@ -8,11 +8,25 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "20"
+      - key: NODE_ENV
+        value: production
       - key: MONGODB_URI
         sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: ADMIN_EMAILS
+        sync: false
+      # Email verification OTP (required for new signups in production).
+      # Brevo free: SMTP_HOST=smtp-relay.brevo.com SMTP_PORT=587
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
         sync: false
       - key: RAZORPAY_KEY_ID
         sync: false

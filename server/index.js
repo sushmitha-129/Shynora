@@ -8,15 +8,18 @@ import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import Razorpay from "razorpay";
+import nodemailer from "nodemailer";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
-
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = process.env.JWT_SECRET || "dev-change-me";
-const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean);
+const JWT_SECRET = process.env.JWT_SECRET || "dev-only-change-me";
+const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+const IS_PROD = process.env.NODE_ENV === "production" || !!process.env.RENDER;
+const SMTP_CONFIGURED = !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+const ORDER_STATUSES = ["pending_payment","awaiting_payment","placed","confirmed","dispatched","shipped","out_for_delivery","delivered","cancelled"];
 
 export const seedProducts = [
  {name:"Heart Necklace",price:499,compareAt:799,category:"Chains",description:"Anti-tarnish, waterproof heart necklace — everyday shine, made for gifting.",stock:25,image:"/images/chain.png",featured:true},
@@ -29,104 +32,270 @@ export const seedProducts = [
  {name:"Bouquet Gift Box",price:899,compareAt:1399,category:"Bouquets",description:"Bouquet-style gift box with jewellery surprise inside.",stock:12,image:"/images/bouquet.png",featured:false},
 ];
 
-// ---------- storage: MongoDB if MONGODB_URI, else in-memory demo ----------
 let dbReady = false;
-const mem = { users: [], products: seedProducts.map((p,i)=>({id:`seed-${i+1}`,...p,isActive:true})), orders: [] };
+const mem = { users: [], products: seedProducts.map((p,i)=>({id:`seed-${i+1}`,...p,isActive:true,createdAt:new Date()})), orders: [] };
 let User, Product, Order;
 if (process.env.MONGODB_URI) {
-  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"}},{timestamps:true});
+  // emailVerified has no default: pre-v2 accounts have it undefined and are
+  // grandfathered as verified in syncUser(). New signups set it false.
+  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"},emailVerified:Boolean,otpHash:String,otpPurpose:String,otpExpires:Date,otpAttempts:{type:Number,default:0},otpSentAt:Date},{timestamps:true});
   const productSchema = new mongoose.Schema({name:String,price:Number,compareAt:Number,category:String,description:String,stock:{type:Number,default:0},image:String,featured:Boolean,isActive:{type:Boolean,default:true}},{timestamps:true});
-  const orderSchema = new mongoose.Schema({userId:String,customer:Object,items:Array,subtotal:Number,shipping:Number,total:Number,status:{type:String,default:"placed"},paymentMethod:String,paymentStatus:{type:String,default:"pending"},razorpayOrderId:String,razorpayPaymentId:String},{timestamps:true});
-  User = mongoose.model("User", userSchema);
-  Product = mongoose.model("Product", productSchema);
-  Order = mongoose.model("Order", orderSchema);
-  mongoose.connect(process.env.MONGODB_URI).then(async()=>{
-    dbReady = true;
-    if (await Product.countDocuments() === 0) await Product.insertMany(seedProducts);
-    console.log("MongoDB connected, catalog seeded if empty");
-  }).catch(e=>console.error("MongoDB connect failed, using in-memory demo:", e.message));
-} else console.log("No MONGODB_URI — in-memory demo mode (data resets on restart)");
+  const orderSchema = new mongoose.Schema({userId:String,customer:Object,items:Array,subtotal:Number,shipping:Number,total:Number,status:{type:String,default:"awaiting_payment"},paymentMethod:String,paymentStatus:{type:String,default:"pending"},razorpayOrderId:String,razorpayPaymentId:String,statusHistory:{type:Array,default:[]},stockDeducted:{type:Boolean,default:false}},{timestamps:true});
+  User = mongoose.model("User", userSchema); Product = mongoose.model("Product", productSchema); Order = mongoose.model("Order", orderSchema);
+  mongoose.connect(process.env.MONGODB_URI).then(async()=>{ dbReady=true; if(await Product.countDocuments()===0) await Product.insertMany(seedProducts); console.log("MongoDB connected"); })
+    .catch(e=>console.error("MongoDB connect failed, in-memory demo:", e.message));
+} else console.log("No MONGODB_URI — in-memory demo mode");
 
-const norm = (d)=> d ? ({...d, id: String(d._id || d.id), _id: undefined, passwordHash: undefined}) : d;
+const norm = d => d ? ({...d, id:String(d._id||d.id), _id:undefined, passwordHash:undefined, otpHash:undefined}) : d;
+const withId = u => u ? ({...u, id:String(u._id||u.id)}) : null;
 const store = {
-  async findUser(email){ if(dbReady){const u=await User.findOne({email}).lean(); return u?{...u,id:String(u._id)}:null;} return mem.users.find(u=>u.email===email)||null; },
-  async createUser(u){ if(dbReady){const c=await User.create(u); return {...c.toObject(),id:String(c._id)};} const c={id:crypto.randomUUID(),...u}; mem.users.push(c); return c; },
-  async products(){ if(dbReady) return (await Product.find({isActive:true}).lean()).map(norm); return mem.products.filter(p=>p.isActive); },
+  async findUser(email){ if(dbReady) return withId(await User.findOne({email}).lean()); return mem.users.find(u=>u.email===email)||null; },
+  async findUserById(id){ if(dbReady && mongoose.isValidObjectId(id)) return withId(await User.findById(id).lean()); return mem.users.find(u=>u.id===id)||null; },
+  async createUser(u){ if(dbReady) return withId((await User.create(u)).toObject()); const c={id:crypto.randomUUID(),createdAt:new Date(),...u}; mem.users.push(c); return c; },
+  async updateUser(id,patch){ if(dbReady && mongoose.isValidObjectId(id)) return withId(await User.findByIdAndUpdate(id,patch,{new:true}).lean()); const u=mem.users.find(x=>x.id===id); if(u)Object.assign(u,patch); return u||null; },
+  async allUsers(){ if(dbReady) return (await User.find({}).lean()).map(withId); return mem.users; },
+  async products(all=false){ if(dbReady) return (await Product.find(all?{}:{isActive:true}).sort({createdAt:-1}).lean()).map(norm); return mem.products.filter(p=>all||p.isActive); },
   async product(id){ if(dbReady && mongoose.isValidObjectId(id)){const p=await Product.findById(id).lean(); return p?norm(p):null;} return mem.products.find(p=>p.id===id)||null; },
-  async createProduct(p){ if(dbReady){const c=await Product.create(p); return norm(c.toObject());} const c={id:crypto.randomUUID(),isActive:true,...p}; mem.products.unshift(c); return c; },
-  async deleteProduct(id){ if(dbReady && mongoose.isValidObjectId(id)){await Product.findByIdAndUpdate(id,{isActive:false}); return;} const p=mem.products.find(x=>x.id===id); if(p)p.isActive=false; },
-  async createOrder(o){ if(dbReady){const c=await Order.create(o); return norm(c.toObject());} const c={id:crypto.randomUUID(),createdAt:new Date(),...o}; mem.orders.unshift(c); return c; },
-  async orders(filter={}){ if(dbReady) return (await Order.find(filter).sort({createdAt:-1}).lean()).map(norm); return mem.orders.filter(o=>!filter.userId||o.userId===filter.userId); },
-  async updateOrder(id,patch){ if(dbReady && mongoose.isValidObjectId(id)){const c=await Order.findByIdAndUpdate(id,patch,{new:true}).lean(); return c?norm(c):null;} const o=mem.orders.find(x=>x.id===id); if(o)Object.assign(o,patch); return o||null; },
+  async createProduct(p){ if(dbReady) return norm((await Product.create(p)).toObject()); const c={id:crypto.randomUUID(),isActive:true,createdAt:new Date(),...p}; mem.products.unshift(c); return c; },
+  async updateProduct(id,patch){ if(dbReady && mongoose.isValidObjectId(id)){const c=await Product.findByIdAndUpdate(id,patch,{new:true}).lean(); return c?norm(c):null;} const p=mem.products.find(x=>x.id===id); if(p)Object.assign(p,patch); return p||null; },
+  async createOrder(o){ if(dbReady) return norm((await Order.create(o)).toObject()); const c={id:crypto.randomUUID(),createdAt:new Date(),updatedAt:new Date(),...o}; mem.orders.unshift(c); return norm(c); },
+  async order(id){ if(dbReady && mongoose.isValidObjectId(id)){const o=await Order.findById(id).lean(); return o?norm(o):null;} const o=mem.orders.find(x=>x.id===id); return o?norm(o):null; },
+  async orders(filter={}){ if(dbReady) return (await Order.find(filter).sort({createdAt:-1}).lean()).map(norm); return mem.orders.filter(o=>!filter.userId||o.userId===filter.userId).map(norm); },
+  async updateOrder(id,patch){ if(dbReady && mongoose.isValidObjectId(id)){const c=await Order.findByIdAndUpdate(id,patch,{new:true}).lean(); return c?norm(c):null;} const o=mem.orders.find(x=>x.id===id); if(o){Object.assign(o,patch);o.updatedAt=new Date();} return o?norm(o):null; },
 };
 
-const sign = (u)=>jwt.sign({sub:u.id,email:u.email,role:u.role,name:u.name},JWT_SECRET,{expiresIn:"30d"});
-const publicUser = (u)=>({id:u.id,name:u.name,email:u.email,role:u.role});
-function auth(req,res,next){ const t=(req.headers.authorization||"").replace("Bearer ",""); if(!t) return res.status(401).json({error:"Login required"}); try{req.user=jwt.verify(t,JWT_SECRET); next();}catch{res.status(401).json({error:"Session expired, login again"});} }
-const adminOnly=(req,res,next)=> req.user.role==="admin"?next():res.status(403).json({error:"Admins only"});
+const sign = u => jwt.sign({sub:u.id,email:u.email,role:u.role,name:u.name},JWT_SECRET,{expiresIn:"30d"});
+const publicUser = u => ({id:u.id,name:u.name,email:u.email,role:u.role,emailVerified:u.emailVerified!==false});
+const isAdminEmail = email => ADMIN_EMAILS.includes((email||"").toLowerCase());
 
-app.get("/api/health",(_req,res)=>res.json({ok:true,db:dbReady?"mongodb":"in-memory-demo",razorpay:!!process.env.RAZORPAY_KEY_ID}));
-app.post("/api/auth/register",async(req,res)=>{
-  const {name,email,password}=req.body||{};
-  if(!name||!email||!password||password.length<6) return res.status(400).json({error:"Name, email and password (min 6 chars) required"});
-  const em=email.toLowerCase().trim();
-  if(await store.findUser(em)) return res.status(409).json({error:"Account already exists. Please login."});
-  const role = ADMIN_EMAILS.includes(em)?"admin":"customer";
-  const user=await store.createUser({name,email:em,passwordHash:await bcrypt.hash(password,10),role});
-  res.status(201).json({token:sign(user),user:publicUser(user)});
+// Fix for existing accounts: promote ADMIN_EMAILS to admin, grandfather pre-v2 verified.
+async function syncUser(user){
+  if(!user) return user;
+  const patch={};
+  if(isAdminEmail(user.email) && user.role!=="admin") patch.role="admin";
+  if(user.emailVerified===undefined) patch.emailVerified=true;
+  return Object.keys(patch).length ? store.updateUser(user.id,patch) : user;
+}
+async function auth(req,res,next){
+  const t=(req.headers.authorization||"").replace("Bearer ","");
+  if(!t) return res.status(401).json({error:"Login required"});
+  let payload; try{ payload=jwt.verify(t,JWT_SECRET); }catch{ return res.status(401).json({error:"Session expired, login again"}); }
+  let user = await store.findUserById(payload.sub) || await store.findUser(payload.email);
+  if(!user) return res.status(401).json({error:"Account not found, login again"});
+  user = await syncUser(user);
+  if(user.emailVerified===false) return res.status(403).json({error:"Please verify your email first",code:"EMAIL_NOT_VERIFIED"});
+  req.user={sub:user.id,email:user.email,role:user.role,name:user.name}; req.dbUser=user; next();
+}
+const adminOnly=(req,res,next)=> req.user.role==="admin"?next():res.status(403).json({error:"Admins only"});
+const strongPassword=p=> typeof p==="string" && p.length>=8 && /[A-Za-z]/.test(p) && /\d/.test(p);
+const validEmail=e=> /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e||"");
+const hits=new Map();
+function rateLimit(req,res,next){
+  const key=`${req.ip}:${(req.body?.email||"").toLowerCase()}:${req.path}`, now=Date.now();
+  const arr=(hits.get(key)||[]).filter(t=>now-t<15*60*1000);
+  if(arr.length>=20) return res.status(429).json({error:"Too many attempts. Try again in a few minutes."});
+  arr.push(now); hits.set(key,arr); next();
+}
+
+// OTP email via SMTP (e.g. Brevo). Production without SMTP refuses signup
+// rather than faking verification; dev returns devOtp for local testing only.
+let transporter=null;
+if(SMTP_CONFIGURED) transporter=nodemailer.createTransport({host:process.env.SMTP_HOST,port:Number(process.env.SMTP_PORT||587),secure:Number(process.env.SMTP_PORT||587)===465,auth:{user:process.env.SMTP_USER,pass:process.env.SMTP_PASS}});
+async function sendOtpEmail(email,otp,purpose){
+  if(!transporter) return false;
+  const line = purpose==="reset" ? "Use this code to reset your Shynora password:" : "Welcome to Shynora! Use this code to verify your email:";
+  await transporter.sendMail({from:process.env.SMTP_FROM||process.env.SMTP_USER,to:email,
+    subject:purpose==="reset"?"Shynora password reset code":"Verify your Shynora account",
+    text:`${line}\n\n${otp}\n\nExpires in 10 minutes. If you did not request it, ignore this email.`,
+    html:`<div style="font-family:sans-serif;max-width:480px;margin:auto;padding:24px;background:#f8f3ef;border-radius:16px"><h2 style="color:#2f4f46;letter-spacing:2px">SHYNORA</h2><p>${line}</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#2f4f46">${otp}</p><p style="color:#666">Expires in 10 minutes.</p></div>`});
+  return true;
+}
+const smtpError=()=>{const e=new Error("Email verification is not set up yet (SMTP missing on server). Please contact Shynora on Instagram @the.shynora.");e.status=503;e.code="EMAIL_NOT_CONFIGURED";return e;};
+async function issueOtp(user,purpose){
+  if(IS_PROD && !SMTP_CONFIGURED) throw smtpError();
+  if(user.otpSentAt && user.otpPurpose===purpose && Date.now()-new Date(user.otpSentAt).getTime()<60000){
+    const e=new Error("Please wait a minute before requesting another code."); e.status=429; throw e;
+  }
+  const otp=String(crypto.randomInt(100000,1000000));
+  await store.updateUser(user.id,{otpHash:await bcrypt.hash(otp,10),otpPurpose:purpose,otpExpires:new Date(Date.now()+10*60*1000),otpAttempts:0,otpSentAt:new Date()});
+  const sent=await sendOtpEmail(user.email,otp,purpose).catch(err=>{console.error("OTP email failed:",err.message);return false;});
+  if(IS_PROD && !sent){const e=new Error("Could not send verification email. Try again shortly.");e.status=502;throw e;}
+  return {sent, ...(IS_PROD?{}:{devOtp:otp})};
+}
+async function checkOtp(user,otp,purpose){
+  if(!user.otpHash||user.otpPurpose!==purpose) return "No code pending. Request a new code.";
+  if(!user.otpExpires||new Date(user.otpExpires).getTime()<Date.now()) return "Code expired. Request a new code.";
+  if((user.otpAttempts||0)>=5) return "Too many wrong attempts. Request a new code.";
+  if(!(await bcrypt.compare(String(otp||""),user.otpHash))){await store.updateUser(user.id,{otpAttempts:(user.otpAttempts||0)+1});return "Incorrect code. Please check and try again.";}
+  return null;
+}
+const clearOtp={otpHash:null,otpPurpose:null,otpExpires:null,otpAttempts:0,otpSentAt:null};
+
+app.get("/api/health",(_req,res)=>res.json({ok:true,db:dbReady?"mongodb":"in-memory-demo",razorpay:!!process.env.RAZORPAY_KEY_ID,emailVerification:SMTP_CONFIGURED,upi:!!process.env.UPI_ID,whatsapp:!!process.env.WHATSAPP_NUMBER}));
+
+app.post("/api/auth/register",rateLimit,async(req,res)=>{
+  const {name,email,password}=req.body||{}; const em=(email||"").toLowerCase().trim();
+  if(!name?.trim()||!validEmail(em)) return res.status(400).json({error:"Valid name and email required"});
+  if(!strongPassword(password)) return res.status(400).json({error:"Password must be at least 8 characters with a letter and a number"});
+  if(IS_PROD && !SMTP_CONFIGURED){const e=smtpError();return res.status(503).json({error:e.message,code:e.code});}
+  const existing=await store.findUser(em);
+  if(existing && existing.emailVerified!==false) return res.status(409).json({error:"Account already exists. Please login."});
+  const user = existing
+    ? await store.updateUser(existing.id,{name:name.trim(),passwordHash:await bcrypt.hash(password,10),role:isAdminEmail(em)?"admin":existing.role,otpSentAt:null})
+    : await store.createUser({name:name.trim(),email:em,passwordHash:await bcrypt.hash(password,10),role:isAdminEmail(em)?"admin":"customer",emailVerified:false});
+  try{ const r=await issueOtp(user,"verify"); res.status(201).json({needsVerification:true,email:em,message:"We sent a 6-digit code to your email.",...r}); }
+  catch(e){ res.status(e.status||500).json({error:e.message,code:e.code}); }
 });
-app.post("/api/auth/login",async(req,res)=>{
-  const {email,password}=req.body||{};
-  const user=await store.findUser((email||"").toLowerCase().trim());
-  if(!user||!(await bcrypt.compare(password||"",user.passwordHash))) return res.status(401).json({error:"Incorrect email or password"});
+app.post("/api/auth/verify-email",rateLimit,async(req,res)=>{
+  let user=await store.findUser((req.body?.email||"").toLowerCase().trim());
+  if(!user) return res.status(404).json({error:"Account not found. Please sign up."});
+  if(user.emailVerified!==false){user=await syncUser(user);return res.json({token:sign(user),user:publicUser(user)});}
+  const err=await checkOtp(user,req.body?.otp,"verify"); if(err) return res.status(400).json({error:err});
+  user=await syncUser(await store.updateUser(user.id,{emailVerified:true,...clearOtp}));
   res.json({token:sign(user),user:publicUser(user)});
 });
-app.get("/api/auth/me",auth,(req,res)=>res.json({user:{id:req.user.sub,name:req.user.name,email:req.user.email,role:req.user.role}}));
+app.post("/api/auth/resend-otp",rateLimit,async(req,res)=>{
+  const user=await store.findUser((req.body?.email||"").toLowerCase().trim());
+  if(!user) return res.status(404).json({error:"Account not found. Please sign up."});
+  if(user.emailVerified!==false) return res.json({message:"Email already verified. Please login."});
+  try{const r=await issueOtp(user,"verify");res.json({message:"New code sent to your email.",...r});}
+  catch(e){res.status(e.status||500).json({error:e.message,code:e.code});}
+});
+app.post("/api/auth/login",rateLimit,async(req,res)=>{
+  const em=(req.body?.email||"").toLowerCase().trim();
+  let user=await store.findUser(em);
+  if(!user||!(await bcrypt.compare(req.body?.password||"",user.passwordHash))) return res.status(401).json({error:"Incorrect email or password"});
+  user=await syncUser(user);
+  if(user.emailVerified===false) return res.status(403).json({error:"Please verify your email first. We can send you a new code.",code:"EMAIL_NOT_VERIFIED",email:em});
+  res.json({token:sign(user),user:publicUser(user)});
+});
+app.post("/api/auth/forgot-password",rateLimit,async(req,res)=>{
+  const user=await store.findUser((req.body?.email||"").toLowerCase().trim());
+  if(!user) return res.json({message:"If an account exists for that email, a reset code has been sent."});
+  try{const r=await issueOtp(user,"reset");res.json({message:"If an account exists for that email, a reset code has been sent.",...r});}
+  catch(e){res.status(e.status||500).json({error:e.message,code:e.code});}
+});
+app.post("/api/auth/reset-password",rateLimit,async(req,res)=>{
+  const user=await store.findUser((req.body?.email||"").toLowerCase().trim());
+  if(!user) return res.status(404).json({error:"Account not found"});
+  if(!strongPassword(req.body?.password)) return res.status(400).json({error:"Password must be at least 8 characters with a letter and a number"});
+  const err=await checkOtp(user,req.body?.otp,"reset"); if(err) return res.status(400).json({error:err});
+  const updated=await syncUser(await store.updateUser(user.id,{passwordHash:await bcrypt.hash(req.body.password,10),emailVerified:true,...clearOtp}));
+  res.json({token:sign(updated),user:publicUser(updated)});
+});
+app.get("/api/auth/me",auth,(req,res)=>res.json({user:publicUser(req.dbUser)}));
 
+const sanitizeProduct=(b={})=>({name:String(b.name||"").trim(),price:Math.max(0,Number(b.price)||0),compareAt:b.compareAt?Number(b.compareAt):undefined,category:String(b.category||"").trim(),description:String(b.description||"").trim(),stock:Math.max(0,Number(b.stock)||0),image:String(b.image||"/images/combo_jewellry.png"),featured:!!b.featured,...(b.isActive!==undefined?{isActive:!!b.isActive}:{})});
 app.get("/api/products",async(_req,res)=>res.json({products:await store.products()}));
-app.get("/api/products/:id",async(req,res)=>{const p=await store.product(req.params.id); if(!p)return res.status(404).json({error:"Product not found"}); res.json({product:p});});
-app.post("/api/products",auth,adminOnly,async(req,res)=>res.status(201).json({product:await store.createProduct(req.body)}));
-app.delete("/api/products/:id",auth,adminOnly,async(req,res)=>{await store.deleteProduct(req.params.id); res.json({ok:true});});
+app.get("/api/products/:id",async(req,res)=>{const p=await store.product(req.params.id);if(!p||p.isActive===false)return res.status(404).json({error:"Product not found"});res.json({product:p});});
+app.get("/api/admin/products",auth,adminOnly,async(_req,res)=>res.json({products:await store.products(true)}));
+app.post("/api/products",auth,adminOnly,async(req,res)=>{const p=sanitizeProduct(req.body);if(!p.name||!p.price||!p.category)return res.status(400).json({error:"Name, price and category required"});res.status(201).json({product:await store.createProduct({isActive:true,...p})});});
+app.patch("/api/products/:id",auth,adminOnly,async(req,res)=>{const p=await store.updateProduct(req.params.id,sanitizeProduct(req.body));if(!p)return res.status(404).json({error:"Product not found"});res.json({product:p});});
+app.delete("/api/products/:id",auth,adminOnly,async(req,res)=>{await store.updateProduct(req.params.id,{isActive:false});res.json({ok:true});});
 
-app.get("/api/payment/config",(_req,res)=>res.json({razorpayEnabled:!!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET),keyId:process.env.RAZORPAY_KEY_ID||null,upiId:process.env.UPI_ID||null,whatsapp:process.env.WHATSAPP_NUMBER||null}));
-
+app.get("/api/payment/config",(_req,res)=>res.json({razorpayEnabled:!!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET),keyId:process.env.RAZORPAY_KEY_ID||null,upiId:process.env.UPI_ID||null,whatsapp:process.env.WHATSAPP_NUMBER||null,codEnabled:true}));
+const historyEntry=(status,note="")=>({status,note,at:new Date().toISOString()});
 async function buildOrder(userId,body){
+  const c=body.customer||{};
+  if(!c.name?.trim()||!/^[6-9]\d{9}$/.test(String(c.phone||"").replace(/\D/g,"").slice(-10))||!c.address?.trim()||!c.city?.trim()||!/^\d{6}$/.test(String(c.pincode||"")))
+    throw new Error("Please fill name, 10-digit phone, address, city and 6-digit PIN code");
   const items=[];
-  for(const it of body.items||[]){ const p=await store.product(it.id); if(!p) throw new Error("A product in your cart is unavailable"); const qty=Math.max(1,Math.min(10,Number(it.quantity)||1)); items.push({id:p.id,name:p.name,price:p.price,image:p.image,quantity:qty}); }
+  for(const it of body.items||[]){
+    const p=await store.product(it.id);
+    if(!p||p.isActive===false) throw new Error("A product in your cart is unavailable");
+    const qty=Math.max(1,Math.min(10,Number(it.quantity)||1));
+    if((p.stock??0)<qty) throw new Error(`Only ${p.stock} left of ${p.name}`);
+    items.push({id:p.id,name:p.name,price:p.price,image:p.image,quantity:qty});
+  }
   if(!items.length) throw new Error("Cart is empty");
-  const subtotal=items.reduce((s,i)=>s+i.price*i.quantity,0);
-  const shipping=subtotal>=999?0:79;
-  return {userId,customer:body.customer||{},items,subtotal,shipping,total:subtotal+shipping,status:"placed",paymentMethod:body.paymentMethod||"upi",paymentStatus:"pending"};
+  const subtotal=items.reduce((s,i)=>s+i.price*i.quantity,0), shipping=subtotal>=999?0:79;
+  return {userId,customer:c,items,subtotal,shipping,total:subtotal+shipping};
+}
+async function deductStock(order){
+  if(order.stockDeducted) return;
+  for(const i of order.items){const p=await store.product(i.id);if(p)await store.updateProduct(i.id,{stock:Math.max(0,(p.stock||0)-i.quantity)});}
+  await store.updateOrder(order.id,{stockDeducted:true});
 }
 app.post("/api/orders",auth,async(req,res)=>{
-  try{ const order=await store.createOrder(await buildOrder(req.user.sub,req.body)); res.status(201).json({order}); }
-  catch(e){ res.status(400).json({error:e.message}); }
+  try{
+    const method=req.body.paymentMethod;
+    if(method==="razorpay") return res.status(400).json({error:"Use Razorpay checkout to pay online"});
+    if(!["upi","cod"].includes(method)) return res.status(400).json({error:"Choose a payment method: UPI or Cash on Delivery"});
+    const draft=await buildOrder(req.user.sub,req.body), isCod=method==="cod", status=isCod?"confirmed":"awaiting_payment";
+    const order=await store.createOrder({...draft,status,paymentMethod:method,paymentStatus:isCod?"cod_pending":"pending",
+      statusHistory:[historyEntry("placed","Order placed"),historyEntry(status,isCod?"Cash on Delivery — pay when your order arrives":"Awaiting UPI payment confirmation")]});
+    if(isCod) await deductStock(order);
+    res.status(201).json({order:await store.order(order.id)});
+  }catch(e){res.status(400).json({error:e.message});}
 });
 app.get("/api/orders/mine",auth,async(req,res)=>res.json({orders:await store.orders({userId:req.user.sub})}));
-app.get("/api/admin/orders",auth,adminOnly,async(_req,res)=>res.json({orders:await store.orders()}));
-app.patch("/api/admin/orders/:id",auth,adminOnly,async(req,res)=>{
-  const patch={}; if(req.body.status)patch.status=req.body.status; if(req.body.paymentStatus)patch.paymentStatus=req.body.paymentStatus;
-  const order=await store.updateOrder(req.params.id,patch); if(!order)return res.status(404).json({error:"Order not found"}); res.json({order});
+app.get("/api/orders/:id",auth,async(req,res)=>{
+  const o=await store.order(req.params.id);
+  if(!o||(o.userId!==req.user.sub&&req.user.role!=="admin")) return res.status(404).json({error:"Order not found"});
+  res.json({order:o});
 });
-
-// Razorpay: create order first (server-priced), verify signature after checkout
+async function razorpayCheckout(order,res){
+  const rzp=new Razorpay({key_id:process.env.RAZORPAY_KEY_ID,key_secret:process.env.RAZORPAY_KEY_SECRET});
+  const rzpOrder=await rzp.orders.create({amount:order.total*100,currency:"INR",receipt:`shynora_${String(order.id).slice(-12)}`});
+  const updated=await store.updateOrder(order.id,{razorpayOrderId:rzpOrder.id,status:"pending_payment"});
+  res.json({order:updated,razorpayOrderId:rzpOrder.id,amount:rzpOrder.amount,keyId:process.env.RAZORPAY_KEY_ID});
+}
 app.post("/api/payment/razorpay/create",auth,async(req,res)=>{
-  if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET) return res.status(503).json({error:"Razorpay not configured yet. Use UPI/WhatsApp checkout."});
+  if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET) return res.status(503).json({error:"Razorpay not configured yet. Choose UPI or Cash on Delivery."});
   try{
-    const draft=await buildOrder(req.user.sub,{...req.body,paymentMethod:"razorpay"});
-    const rzp=new Razorpay({key_id:process.env.RAZORPAY_KEY_ID,key_secret:process.env.RAZORPAY_KEY_SECRET});
-    const rzpOrder=await rzp.orders.create({amount:draft.total*100,currency:"INR",receipt:`shynora_${Date.now()}`});
-    const order=await store.createOrder({...draft,razorpayOrderId:rzpOrder.id,status:"payment-pending"});
-    res.json({order,razorpayOrderId:rzpOrder.id,amount:rzpOrder.amount,keyId:process.env.RAZORPAY_KEY_ID});
-  }catch(e){ res.status(400).json({error:e.message||"Could not start payment"}); }
+    const draft=await buildOrder(req.user.sub,req.body);
+    const order=await store.createOrder({...draft,status:"pending_payment",paymentMethod:"razorpay",paymentStatus:"pending",statusHistory:[historyEntry("placed","Order placed"),historyEntry("pending_payment","Waiting for Razorpay payment")]});
+    await razorpayCheckout(order,res);
+  }catch(e){res.status(400).json({error:e.message||"Could not start payment"});}
+});
+app.post("/api/payment/razorpay/retry/:id",auth,async(req,res)=>{
+  if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET) return res.status(503).json({error:"Razorpay not configured yet."});
+  const o=await store.order(req.params.id);
+  if(!o||o.userId!==req.user.sub) return res.status(404).json({error:"Order not found"});
+  if(o.paymentStatus==="paid") return res.status(400).json({error:"Order already paid"});
+  try{await razorpayCheckout(o,res);}catch(e){res.status(400).json({error:e.message||"Could not restart payment"});}
 });
 app.post("/api/payment/razorpay/verify",auth,async(req,res)=>{
   const {orderId,razorpay_order_id,razorpay_payment_id,razorpay_signature}=req.body||{};
+  const existing=await store.order(orderId);
+  if(!existing||existing.userId!==req.user.sub) return res.status(404).json({error:"Order not found"});
+  if(existing.razorpayOrderId!==razorpay_order_id) return res.status(400).json({error:"Payment does not match this order"});
   const expected=crypto.createHmac("sha256",process.env.RAZORPAY_KEY_SECRET||"").update(`${razorpay_order_id}|${razorpay_payment_id}`).digest("hex");
   if(!razorpay_signature||expected.length!==razorpay_signature.length||!crypto.timingSafeEqual(Buffer.from(expected),Buffer.from(razorpay_signature)))
     return res.status(400).json({error:"Payment verification failed"});
-  const order=await store.updateOrder(orderId,{status:"placed",paymentStatus:"paid",razorpayPaymentId:razorpay_payment_id});
-  res.json({order});
+  const order=await store.updateOrder(orderId,{status:"confirmed",paymentStatus:"paid",razorpayPaymentId:razorpay_payment_id,statusHistory:[...(existing.statusHistory||[]),historyEntry("confirmed","Payment received via Razorpay")]});
+  await deductStock(order);
+  res.json({order:await store.order(orderId)});
+});
+
+app.get("/api/admin/stats",auth,adminOnly,async(_req,res)=>{
+  const [orders,users,products]=await Promise.all([store.orders(),store.allUsers(),store.products(true)]);
+  res.json({stats:{orders:orders.length,revenue:orders.filter(o=>o.paymentStatus==="paid").reduce((s,o)=>s+o.total,0),
+    codPending:orders.filter(o=>o.paymentStatus==="cod_pending"&&o.status!=="cancelled").reduce((s,o)=>s+o.total,0),
+    awaitingPayment:orders.filter(o=>["pending_payment","awaiting_payment"].includes(o.status)).length,
+    customers:users.filter(u=>u.role!=="admin").length,products:products.filter(p=>p.isActive!==false).length}});
+});
+app.get("/api/admin/orders",auth,adminOnly,async(_req,res)=>res.json({orders:await store.orders()}));
+app.patch("/api/admin/orders/:id",auth,adminOnly,async(req,res)=>{
+  const existing=await store.order(req.params.id);
+  if(!existing) return res.status(404).json({error:"Order not found"});
+  const patch={};
+  if(req.body.status){
+    if(!ORDER_STATUSES.includes(req.body.status)) return res.status(400).json({error:"Invalid status"});
+    patch.status=req.body.status;
+    if(req.body.status!==existing.status) patch.statusHistory=[...(existing.statusHistory||[]),historyEntry(req.body.status,req.body.note||"Updated by Shynora")];
+  }
+  if(req.body.paymentStatus){
+    if(!["pending","paid","cod_pending","failed","refunded"].includes(req.body.paymentStatus)) return res.status(400).json({error:"Invalid payment status"});
+    patch.paymentStatus=req.body.paymentStatus;
+    if(req.body.paymentStatus==="paid"&&["awaiting_payment","pending_payment","placed"].includes(patch.status||existing.status)){
+      patch.status="confirmed";
+      patch.statusHistory=[...(patch.statusHistory||existing.statusHistory||[]),historyEntry("confirmed","Payment confirmed by Shynora")];
+    }
+  }
+  const order=await store.updateOrder(req.params.id,patch);
+  if(["confirmed","dispatched","shipped","out_for_delivery","delivered"].includes(order.status)) await deductStock(order);
+  res.json({order:await store.order(req.params.id)});
 });
 
 const dist=path.join(__dirname,"..","dist");

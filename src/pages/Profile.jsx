@@ -1,6 +1,17 @@
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
-export default function Profile(){const {user,logout}=useAuth(); if(!user) return <div className="p-20 text-center">Please <Link className="underline" to="/login">login</Link></div>;
- return <div className="p-10 max-w-xl mx-auto"><h1 className="text-4xl font-serif mb-6">My Profile</h1><div className="bg-white rounded-3xl p-8 shadow"><p><b>Name:</b> {user.name}</p><p className="mt-2"><b>Email:</b> {user.email}</p>
- <Link to="/orders" className="inline-block mt-6 bg-[#2f4f46] text-white px-6 py-3 rounded-full">My Orders</Link>
- <button onClick={logout} className="ml-3 px-6 py-3 rounded-full border">Logout</button></div></div>;}
+export default function Profile(){
+ const {user,logout}=useAuth(); const navigate=useNavigate();
+ if(!user) return <div className="p-10 sm:p-20 text-center">Please <Link className="underline font-semibold" to="/login">login</Link></div>;
+ return <div className="px-4 py-8 sm:p-10 max-w-xl mx-auto w-full"><h1 className="text-3xl sm:text-4xl font-serif mb-6">My Profile</h1>
+  <div className="bg-white rounded-3xl p-6 sm:p-8 shadow-sm">
+   <div className="flex items-center gap-4"><span className="w-14 h-14 rounded-full bg-[#2f4f46] text-white flex items-center justify-center text-xl font-bold shrink-0">{(user.name||user.email).charAt(0).toUpperCase()}</span>
+    <div className="min-w-0"><p className="font-semibold text-lg truncate">{user.name}</p><p className="text-gray-500 truncate">{user.email}</p>
+    <p className="text-xs mt-1"><span className="bg-[#e8cfc9] text-[#2f4f46] px-2.5 py-1 rounded-full font-semibold capitalize">{user.role}</span>
+    {user.emailVerified&&<span className="bg-green-100 text-green-800 px-2.5 py-1 rounded-full font-semibold ml-2">Email verified ✓</span>}</p></div></div>
+   <div className="flex flex-wrap gap-3 mt-7">
+    <Link to="/orders" className="bg-[#2f4f46] text-white px-6 py-3.5 rounded-full min-h-[48px] font-semibold">My Orders</Link>
+    {user.role==="admin"&&<Link to="/admin" className="bg-[#e8cfc9] text-[#2f4f46] px-6 py-3.5 rounded-full min-h-[48px] font-semibold">Admin Dashboard</Link>}
+    <button onClick={()=>{logout();navigate("/");}} className="px-6 py-3.5 rounded-full border min-h-[48px]">Logout</button>
+   </div></div></div>;
+}
