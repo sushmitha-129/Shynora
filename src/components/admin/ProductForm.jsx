@@ -32,15 +32,12 @@ export default function ProductForm({ refreshProducts }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
 
-    if (!product.image) {
-      alert("Please choose an image.");
-      return;
-    }
+
 
     try {
       setLoading(true);
 
-      const imageUrl = await uploadImage(product.image);
+      const imageUrl = product.image ? await uploadImage(product.image) : "/images/combo_jewellry.png";
 
       await addProduct({
   name: product.name,
@@ -154,7 +151,6 @@ export default function ProductForm({ refreshProducts }) {
           accept="image/*"
           onChange={handleImage}
           className="w-full"
-          required
         />
 
         <button

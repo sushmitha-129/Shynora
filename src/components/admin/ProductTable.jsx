@@ -13,9 +13,7 @@ export default function ProductTable({ refresh }) {
     setProducts(data);
   };
 
-  useEffect(() => {
-    loadProducts();
-  }, [refresh]);
+  useEffect(() => { getAllProducts().then(setProducts).catch(() => {}); }, [refresh]);
 
   const handleDelete = async (id) => {
     const confirmDelete = window.confirm(
