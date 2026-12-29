@@ -22,10 +22,10 @@ export default function AdminDashboard(){
  const shown=filter==="all"?orders:orders.filter(o=>o.status===filter);
  const cards=stats?[
   ["Total Orders",stats.orders],["Revenue (paid)",`₹${stats.revenue}`],
-  ["Awaiting Payment",stats.awaitingPayment],["COD to Collect",`₹${stats.codPending}`],
+  ["Awaiting Payment",stats.awaitingPayment],["Awaiting Amount",`₹${stats.awaitingAmount??0}`],
   ["Customers",stats.customers],["Products Live",stats.products]]:[];
  return <div className="bg-[#faf8f5] min-h-screen"><AdminNavbar/>
-  <div className="px-4 sm:px-6 md:p-10 py-6 max-w-7xl mx-auto w-full">
+  <div className="px-4 sm:px-6 md:p-10 py-6 max-w-7xl mx-auto w-full min-w-0">
    <h1 className="text-3xl sm:text-5xl font-serif mb-6">Dashboard</h1>
    {msg&&<p className="bg-green-50 border border-green-200 text-green-800 rounded-2xl px-4 py-3 mb-5 text-sm">{msg}</p>}
    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4 mb-8">
@@ -52,8 +52,8 @@ export default function AdminDashboard(){
       <div>
        <p><b>{o.customer?.name}</b> · {o.customer?.phone}</p>
        <p className="text-gray-600">{o.customer?.email}</p>
-       <p className="text-gray-600 mt-1">{o.customer?.address}, {o.customer?.city} {o.customer?.pincode}</p>
-       <p className="mt-2">Payment: <b className="capitalize">{o.paymentMethod}</b> · {o.paymentStatus==="cod_pending"?"collect on delivery":o.paymentStatus} · Total <b>₹{o.total}</b></p>
+       <p className="text-gray-600 mt-1 break-words">{o.customer?.address}, {o.customer?.city}, {o.customer?.state} {o.customer?.pincode}{o.customer?.type?` (${o.customer.type})`:""}</p>
+       <p className="mt-2">Payment: <b>{o.paymentMethod==="razorpay"?"Razorpay UPI":o.paymentMethod==="manual"?"WhatsApp/Instagram":o.paymentMethod}</b> · {o.paymentStatus} · Total <b>₹{o.total}</b></p>
       </div>
       <div className="space-y-2">{o.items.map((i,idx)=><div key={idx} className="flex gap-3 items-center">
        {i.image&&<img src={i.image} alt="" className="w-11 h-11 rounded-lg object-cover shrink-0"/>}
@@ -73,9 +73,9 @@ export default function AdminDashboard(){
       <div className="bg-[#f8f3ef] rounded-3xl p-5 mt-2"><OrderTimeline order={o}/></div></details>
     </article>)}
    </>}
-   {tab==="products"&&<div className="grid lg:grid-cols-2 gap-6 items-start">
+   {tab==="products"&&<div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start w-full min-w-0">
     <ProductForm key={editing?.id||"new"} editing={editing} onSaved={()=>{load();}} onCancel={()=>setEditing(null)}/>
-    <div className="bg-white rounded-3xl shadow-sm p-5 sm:p-8">
+    <div className="bg-white rounded-3xl shadow-sm p-4 sm:p-8 w-full min-w-0 overflow-hidden">
      <h2 className="text-2xl sm:text-3xl font-semibold mb-6">All Products</h2>
      {products.length===0?<p>No products yet.</p>:<div className="space-y-3">
       {products.map(p=><div key={p.id} className={`flex gap-3 items-center border border-[#f0e2dc] rounded-2xl p-3 ${p.isActive===false?"opacity-50":""}`}>

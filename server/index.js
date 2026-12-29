@@ -13,7 +13,7 @@ import nodemailer from "nodemailer";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "3mb" }));
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || "dev-only-change-me";
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -38,7 +38,7 @@ let User, Product, Order;
 if (process.env.MONGODB_URI) {
   // emailVerified has no default: pre-v2 accounts have it undefined and are
   // grandfathered as verified in syncUser(). New signups set it false.
-  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"},emailVerified:Boolean,otpHash:String,otpPurpose:String,otpExpires:Date,otpAttempts:{type:Number,default:0},otpSentAt:Date},{timestamps:true});
+  const userSchema = new mongoose.Schema({name:String,email:{type:String,unique:true,lowercase:true},passwordHash:String,role:{type:String,default:"customer"},emailVerified:Boolean,otpHash:String,otpPurpose:String,otpExpires:Date,otpAttempts:{type:Number,default:0},otpSentAt:Date,addresses:{type:Array,default:[]}},{timestamps:true});
   const productSchema = new mongoose.Schema({name:String,price:Number,compareAt:Number,category:String,description:String,stock:{type:Number,default:0},image:String,featured:Boolean,isActive:{type:Boolean,default:true}},{timestamps:true});
   const orderSchema = new mongoose.Schema({userId:String,customer:Object,items:Array,subtotal:Number,shipping:Number,total:Number,status:{type:String,default:"awaiting_payment"},paymentMethod:String,paymentStatus:{type:String,default:"pending"},razorpayOrderId:String,razorpayPaymentId:String,statusHistory:{type:Array,default:[]},stockDeducted:{type:Boolean,default:false}},{timestamps:true});
   User = mongoose.model("User", userSchema); Product = mongoose.model("Product", productSchema); Order = mongoose.model("Order", orderSchema);
@@ -185,7 +185,50 @@ app.post("/api/auth/reset-password",rateLimit,async(req,res)=>{
 });
 app.get("/api/auth/me",auth,(req,res)=>res.json({user:publicUser(req.dbUser)}));
 
-const sanitizeProduct=(b={})=>({name:String(b.name||"").trim(),price:Math.max(0,Number(b.price)||0),compareAt:b.compareAt?Number(b.compareAt):undefined,category:String(b.category||"").trim(),description:String(b.description||"").trim(),stock:Math.max(0,Number(b.stock)||0),image:String(b.image||"/images/combo_jewellry.png"),featured:!!b.featured,...(b.isActive!==undefined?{isActive:!!b.isActive}:{})});
+const validImage=img=>{const v=String(img||"");return (v.startsWith("data:image/")&&v.length<=1300000)||(/^https?:\/\//.test(v)&&v.length<=2000)||v.startsWith("/images/")?v:"/images/combo_jewellry.png";};
+// Saved delivery addresses (Amazon-style address book)
+const INDIAN_STATES=["Andhra Pradesh","Arunachal Pradesh","Assam","Bihar","Chhattisgarh","Goa","Gujarat","Haryana","Himachal Pradesh","Jharkhand","Karnataka","Kerala","Madhya Pradesh","Maharashtra","Manipur","Meghalaya","Mizoram","Nagaland","Odisha","Punjab","Rajasthan","Sikkim","Tamil Nadu","Telangana","Tripura","Uttar Pradesh","Uttarakhand","West Bengal","Andaman and Nicobar Islands","Chandigarh","Dadra and Nagar Haveli and Daman and Diu","Delhi","Jammu and Kashmir","Ladakh","Lakshadweep","Puducherry"];
+function sanitizeAddress(b={}){
+  const a={fullName:String(b.fullName||b.name||"").trim(),phone:String(b.phone||"").replace(/\D/g,"").slice(-10),
+    pincode:String(b.pincode||"").replace(/\D/g,""),house:String(b.house||"").trim(),street:String(b.street||"").trim(),
+    landmark:String(b.landmark||"").trim(),city:String(b.city||"").trim(),state:String(b.state||"").trim(),
+    type:["Home","Work","Other"].includes(b.type)?b.type:"Home",isDefault:!!b.isDefault};
+  if(!a.fullName||!/^[6-9]\d{9}$/.test(a.phone)||!/^\d{6}$/.test(a.pincode)||!a.house||!a.street||!a.city||!a.state)
+    throw new Error("Please fill full name, 10-digit mobile, PIN code, house/flat, street/area, city and state");
+  if(!INDIAN_STATES.includes(a.state)) throw new Error("Please select a valid Indian state");
+  return a;
+}
+const userAddresses=u=>Array.isArray(u?.addresses)?u.addresses:[];
+async function saveAddresses(userId,list){
+  // exactly one default when list non-empty
+  const lastDefault=[...list].reverse().find(a=>a.isDefault);
+  list=list.map(a=>({...a,isDefault:lastDefault?a.id===lastDefault.id:false}));
+  if(list.length&&!lastDefault) list[0]={...list[0],isDefault:true};
+  await store.updateUser(userId,{addresses:list}); return list;
+}
+app.get("/api/addresses",auth,(req,res)=>res.json({addresses:userAddresses(req.dbUser)}));
+app.post("/api/addresses",auth,async(req,res)=>{
+  try{ const a={id:crypto.randomUUID(),...sanitizeAddress(req.body)};
+    const list=await saveAddresses(req.user.sub,[...userAddresses(req.dbUser),a]);
+    res.status(201).json({address:list.find(x=>x.id===a.id),addresses:list});
+  }catch(e){res.status(400).json({error:e.message});}
+});
+app.patch("/api/addresses/:id",auth,async(req,res)=>{
+  try{ const cur=userAddresses(req.dbUser);
+    if(!cur.some(a=>a.id===req.params.id)) return res.status(404).json({error:"Address not found"});
+    const a={id:req.params.id,...sanitizeAddress(req.body)};
+    const list=await saveAddresses(req.user.sub,cur.map(x=>x.id===a.id?a:x));
+    res.json({address:list.find(x=>x.id===a.id),addresses:list});
+  }catch(e){res.status(400).json({error:e.message});}
+});
+app.delete("/api/addresses/:id",auth,async(req,res)=>{
+  const cur=userAddresses(req.dbUser);
+  if(!cur.some(a=>a.id===req.params.id)) return res.status(404).json({error:"Address not found"});
+  const list=await saveAddresses(req.user.sub,cur.filter(a=>a.id!==req.params.id));
+  res.json({ok:true,addresses:list});
+});
+
+const sanitizeProduct=(b={})=>({name:String(b.name||"").trim(),price:Math.max(0,Number(b.price)||0),compareAt:b.compareAt?Number(b.compareAt):undefined,category:String(b.category||"").trim(),description:String(b.description||"").trim(),stock:Math.max(0,Number(b.stock)||0),image:validImage(b.image),featured:!!b.featured,...(b.isActive!==undefined?{isActive:!!b.isActive}:{})});
 app.get("/api/products",async(_req,res)=>res.json({products:await store.products()}));
 app.get("/api/products/:id",async(req,res)=>{const p=await store.product(req.params.id);if(!p||p.isActive===false)return res.status(404).json({error:"Product not found"});res.json({product:p});});
 app.get("/api/admin/products",auth,adminOnly,async(_req,res)=>res.json({products:await store.products(true)}));
@@ -193,12 +236,14 @@ app.post("/api/products",auth,adminOnly,async(req,res)=>{const p=sanitizeProduct
 app.patch("/api/products/:id",auth,adminOnly,async(req,res)=>{const p=await store.updateProduct(req.params.id,sanitizeProduct(req.body));if(!p)return res.status(404).json({error:"Product not found"});res.json({product:p});});
 app.delete("/api/products/:id",auth,adminOnly,async(req,res)=>{await store.updateProduct(req.params.id,{isActive:false});res.json({ok:true});});
 
-app.get("/api/payment/config",(_req,res)=>res.json({razorpayEnabled:!!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET),keyId:process.env.RAZORPAY_KEY_ID||null,upiId:process.env.UPI_ID||null,whatsapp:process.env.WHATSAPP_NUMBER||null,codEnabled:true}));
+app.get("/api/payment/config",(_req,res)=>res.json({razorpayEnabled:!!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET),keyId:process.env.RAZORPAY_KEY_ID||null,upiId:process.env.UPI_ID||null,whatsapp:process.env.WHATSAPP_NUMBER||null}));
 const historyEntry=(status,note="")=>({status,note,at:new Date().toISOString()});
 async function buildOrder(userId,body){
   const c=body.customer||{};
-  if(!c.name?.trim()||!/^[6-9]\d{9}$/.test(String(c.phone||"").replace(/\D/g,"").slice(-10))||!c.address?.trim()||!c.city?.trim()||!/^\d{6}$/.test(String(c.pincode||"")))
-    throw new Error("Please fill name, 10-digit phone, address, city and 6-digit PIN code");
+  const addrText=c.address?.trim()||[c.house,c.street,c.landmark&&`Near ${c.landmark}`].filter(Boolean).join(", ");
+  if(!c.name?.trim()||!/^[6-9]\d{9}$/.test(String(c.phone||"").replace(/\D/g,"").slice(-10))||!addrText||!c.city?.trim()||!c.state?.trim()||!/^\d{6}$/.test(String(c.pincode||"")))
+    throw new Error("Please fill name, 10-digit phone, house/street address, city, state and 6-digit PIN code");
+  c.address=addrText;
   const items=[];
   for(const it of body.items||[]){
     const p=await store.product(it.id);
@@ -220,11 +265,11 @@ app.post("/api/orders",auth,async(req,res)=>{
   try{
     const method=req.body.paymentMethod;
     if(method==="razorpay") return res.status(400).json({error:"Use Razorpay checkout to pay online"});
-    if(!["upi","cod"].includes(method)) return res.status(400).json({error:"Choose a payment method: UPI or Cash on Delivery"});
-    const draft=await buildOrder(req.user.sub,req.body), isCod=method==="cod", status=isCod?"confirmed":"awaiting_payment";
-    const order=await store.createOrder({...draft,status,paymentMethod:method,paymentStatus:isCod?"cod_pending":"pending",
-      statusHistory:[historyEntry("placed","Order placed"),historyEntry(status,isCod?"Cash on Delivery — pay when your order arrives":"Awaiting UPI payment confirmation")]});
-    if(isCod) await deductStock(order);
+    if(!["manual","upi","whatsapp","instagram"].includes(method))
+      return res.status(400).json({error:"Cash on Delivery is not available. Pay online via Razorpay UPI, or confirm via WhatsApp/Instagram."});
+    const draft=await buildOrder(req.user.sub,req.body);
+    const order=await store.createOrder({...draft,status:"awaiting_payment",paymentMethod:"manual",paymentStatus:"pending",
+      statusHistory:[historyEntry("placed","Order placed"),historyEntry("awaiting_payment","Awaiting payment confirmation via WhatsApp/Instagram")]});
     res.status(201).json({order:await store.order(order.id)});
   }catch(e){res.status(400).json({error:e.message});}
 });
@@ -241,7 +286,7 @@ async function razorpayCheckout(order,res){
   res.json({order:updated,razorpayOrderId:rzpOrder.id,amount:rzpOrder.amount,keyId:process.env.RAZORPAY_KEY_ID});
 }
 app.post("/api/payment/razorpay/create",auth,async(req,res)=>{
-  if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET) return res.status(503).json({error:"Razorpay not configured yet. Choose UPI or Cash on Delivery."});
+  if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET) return res.status(503).json({error:"Razorpay not configured yet. Confirm via WhatsApp/Instagram instead."});
   try{
     const draft=await buildOrder(req.user.sub,req.body);
     const order=await store.createOrder({...draft,status:"pending_payment",paymentMethod:"razorpay",paymentStatus:"pending",statusHistory:[historyEntry("placed","Order placed"),historyEntry("pending_payment","Waiting for Razorpay payment")]});
@@ -271,7 +316,7 @@ app.post("/api/payment/razorpay/verify",auth,async(req,res)=>{
 app.get("/api/admin/stats",auth,adminOnly,async(_req,res)=>{
   const [orders,users,products]=await Promise.all([store.orders(),store.allUsers(),store.products(true)]);
   res.json({stats:{orders:orders.length,revenue:orders.filter(o=>o.paymentStatus==="paid").reduce((s,o)=>s+o.total,0),
-    codPending:orders.filter(o=>o.paymentStatus==="cod_pending"&&o.status!=="cancelled").reduce((s,o)=>s+o.total,0),
+    awaitingAmount:orders.filter(o=>["pending_payment","awaiting_payment"].includes(o.status)).reduce((s,o)=>s+o.total,0),
     awaitingPayment:orders.filter(o=>["pending_payment","awaiting_payment"].includes(o.status)).length,
     customers:users.filter(u=>u.role!=="admin").length,products:products.filter(p=>p.isActive!==false).length}});
 });
@@ -286,7 +331,7 @@ app.patch("/api/admin/orders/:id",auth,adminOnly,async(req,res)=>{
     if(req.body.status!==existing.status) patch.statusHistory=[...(existing.statusHistory||[]),historyEntry(req.body.status,req.body.note||"Updated by Shynora")];
   }
   if(req.body.paymentStatus){
-    if(!["pending","paid","cod_pending","failed","refunded"].includes(req.body.paymentStatus)) return res.status(400).json({error:"Invalid payment status"});
+    if(!["pending","paid","failed","refunded"].includes(req.body.paymentStatus)) return res.status(400).json({error:"Invalid payment status"});
     patch.paymentStatus=req.body.paymentStatus;
     if(req.body.paymentStatus==="paid"&&["awaiting_payment","pending_payment","placed"].includes(patch.status||existing.status)){
       patch.status="confirmed";

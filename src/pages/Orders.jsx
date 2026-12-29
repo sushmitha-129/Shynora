@@ -30,13 +30,13 @@ export default function Orders(){
      <div className="flex-1 min-w-0"><p className="font-medium leading-snug">{i.name}</p><p className="text-sm text-gray-500">Qty {i.quantity}</p></div>
      <b>₹{i.price*i.quantity}</b></div>)}</div>
    <div className="flex flex-wrap justify-between gap-2 mt-4 pt-4 border-t border-[#f0e2dc] text-sm">
-    <span>Payment: <b className="capitalize">{o.paymentMethod}</b> · {o.paymentStatus==="cod_pending"?"pay on delivery":o.paymentStatus}</span>
+    <span>Payment: <b>{o.paymentMethod==="razorpay"?"Razorpay UPI":o.paymentMethod==="manual"?"WhatsApp/Instagram":o.paymentMethod}</b> · {o.paymentStatus}</span>
     <span>Total <b className="text-base">₹{o.total}</b>{o.shipping?` (incl. ₹${o.shipping} shipping)`:" (free shipping)"}</span>
    </div>
-   {o.customer?.address&&<p className="text-sm text-gray-500 mt-2">Deliver to: {o.customer.name}, {o.customer.address}, {o.customer.city} {o.customer.pincode}</p>}
+   {o.customer?.address&&<p className="text-sm text-gray-500 mt-2">Deliver to: {o.customer.name}, {o.customer.address}, {o.customer.city}, {o.customer.state} {o.customer.pincode}</p>}
    {["pending_payment","awaiting_payment"].includes(o.status)&&<div className="mt-4 flex flex-wrap gap-3">
      {config.razorpayEnabled&&<button onClick={()=>payNow(o)} className="bg-[#2f4f46] text-white px-6 py-3 rounded-full min-h-[48px] font-semibold">Pay ₹{o.total} Now</button>}
-     {config.upiId&&<p className="text-sm self-center">or UPI to <b>{config.upiId}</b> & share screenshot{config.whatsapp?<> on <a className="underline font-semibold" href={`https://wa.me/${config.whatsapp}`} target="_blank" rel="noreferrer">WhatsApp</a></>:" on Instagram"}</p>}
+     {config.upiId&&<p className="text-sm self-center">or pay UPI to <b>{config.upiId}</b> & share screenshot{config.whatsapp?<> on <a className="underline font-semibold" href={`https://wa.me/${config.whatsapp}`} target="_blank" rel="noreferrer">WhatsApp</a></>:" on Instagram"}</p>}
     </div>}
    <div className="mt-6 bg-[#f8f3ef] rounded-3xl p-5"><h3 className="font-semibold mb-4">Track Order</h3><OrderTimeline order={o}/></div>
   </article>)}
